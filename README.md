@@ -35,4 +35,5 @@ More plugins, more instruments.
 - **MVAVE FM1** — a 27-key 6-operator FM synth lands here in a couple weeks; building a full FM engine and editor around it
 - More plugins — compressor, filter, saturation, whatever the track needs
 - More instruments — sampler tricks, synth voices, drum machines
+- Deeper sound customization — per-sample envelopes, pitching, layering, macro controls
 - Export to stems / Ableton
