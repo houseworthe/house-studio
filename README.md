@@ -30,6 +30,9 @@ Drop one-shots in `~/Documents/Music/HouseStudio/` and they show up in the brows
 
 ## Roadmap
 
-- **MVAVE FM1** — a 27-key 6-operator FM synth is landing here in a couple weeks; building an FM engine and editor around it
+More plugins, more instruments.
+
+- **MVAVE FM1** — a 27-key 6-operator FM synth lands here in a couple weeks; building a full FM engine and editor around it
+- More plugins — compressor, filter, saturation, whatever the track needs
+- More instruments — sampler tricks, synth voices, drum machines
 - Export to stems / Ableton
-- The rest of the studio
