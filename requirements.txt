@@ -1,0 +1,4 @@
+numpy
+aiohttp
+python-rtmidi
+sounddevice
