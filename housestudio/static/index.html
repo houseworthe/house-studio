@@ -1,6 +1,8 @@
 <!doctype html>
 <html lang="en">
 <head>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+    <link rel="icon" href="/static/favicon.png" type="image/png" sizes="64x64">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>House Studio</title>
@@ -15,6 +17,7 @@
       <button id="rec" class="tbtn" title="arm capture: pads record their drum loops, keys record the bassline">●</button>
       <button id="save" class="tbtn" title="save project">💾</button>
       <button id="loadbtn" class="tbtn" title="reload last saved">📂</button>
+      <button id="export" class="tbtn" title="export the arrangement to a WAV file">⬇</button>
       <label class="field" title="tempo"><input id="bpm" type="number" min="60" max="200" step="0.5"></label>
       <div id="pos">S1·b1</div>
       <div id="meter" title="output peak"><i></i></div>
@@ -23,10 +26,8 @@
     <div id="padpanel"></div>
     <h2>Knobs</h2>
     <div id="knobpanel"></div>
-    <h2>Tracks</h2>
-    <nav id="chtabs"></nav>
     <h2 id="samphead">Samples</h2>
-    <ul id="samplelist"></ul>
+    <div id="samplebrowser"></div>
   </aside>
   <section id="arrangement">
     <div id="arrtools"></div>

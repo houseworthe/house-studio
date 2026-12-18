@@ -3,6 +3,8 @@ import asyncio
 import gc
 import os
 import sys
+import threading
+import time
 
 import sounddevice as sd
 
@@ -41,17 +43,58 @@ def main():
                     samples_dir=a.samples)
     if server.load_project_file():
         print("[project] loaded saved session")
-    if not a.no_audio:
+    stream = None
+
+    def open_stream():
         def cb(out, frames, _t, status):
             if status:
                 print(f"[audio] {status}", file=sys.stderr)
             out[:] = engine.mix(frames)
-
-        stream = sd.OutputStream(samplerate=SR, blocksize=a.blocksize, channels=2,
-                                 dtype="float32", latency="low", callback=cb)
-        stream.start()
-        print(f"[audio] {sd.query_devices(stream.device)['name']} @ {SR}Hz "
+        s = sd.OutputStream(samplerate=SR, blocksize=a.blocksize, channels=2,
+                            dtype="float32", latency="low", callback=cb)
+        s.start()
+        print(f"[audio] {sd.query_devices(s.device)['name']} @ {SR}Hz "
               f"block={a.blocksize} (~{a.blocksize / SR * 1000:.1f}ms)")
+        return s
+
+    def rescan_audio():
+        """Reopen the output stream on the current default device."""
+        nonlocal stream
+        try:
+            if stream:
+                stream.close()
+        except Exception:
+            pass
+        try:
+            stream = open_stream()
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"[audio] reopen failed: {e}", file=sys.stderr)
+            return False
+
+    if not a.no_audio:
+        stream = open_stream()
+
+        def device_watcher():
+            import hashlib
+            last = None
+            while True:
+                time.sleep(2.0)
+                try:
+                    devs = sd.query_devices()
+                    h = hashlib.md5(",".join(
+                        f"{d['name']}:{d['max_output_channels']}"
+                        for d in devs).encode()).hexdigest()
+                    if last is not None and h != last:
+                        print("[audio] device list changed — switching output")
+                        rescan_audio()
+                    last = h
+                except Exception:
+                    pass
+
+        threading.Thread(target=device_watcher, daemon=True).start()
+
+    server.rescan_audio = rescan_audio if not a.no_audio else None
 
     gc.collect()
     gc.freeze()

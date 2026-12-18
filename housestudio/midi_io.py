@@ -88,9 +88,12 @@ class Midi:
                 idx = e.pad_notes.index(d1)
                 cid = e.pad_map[idx] if idx < len(e.pad_map) else None
                 if cid is not None:
-                    e.trigger(cid, vel)
-                    e.flash_pad(cid)
-                    e.capture_drum(cid, vel)
+                    if e.pad_mute_mode:
+                        e.toggle_mute(cid)
+                    else:
+                        e.trigger(cid, vel)
+                        e.flash_pad(cid)
+                        e.capture_drum(cid, vel)
                 return
             if d1 in e.pad_notes_b:
                 idx = e.pad_notes_b.index(d1)

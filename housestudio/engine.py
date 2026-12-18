@@ -13,11 +13,12 @@ BASS_F0 = 65.41  # C2
 
 
 class Voice:
-    __slots__ = ("buf", "pos", "gain", "delay", "rel_from", "cid")
+    __slots__ = ("buf", "pos", "gain", "delay", "rel_from", "cid", "rate")
 
-    def __init__(self, buf, gain, delay=0, rel_from=None, cid=None):
+    def __init__(self, buf, gain, delay=0, rel_from=None, cid=None, rate=1.0):
         self.buf = buf
-        self.pos = 0
+        self.pos = 0.0
+        self.rate = float(rate)
         self.gain = gain
         self.delay = delay
         self.rel_from = rel_from
@@ -41,6 +42,7 @@ class Engine:
         self.muted = set()               # muted channel ids
         self.solo = set()                # soloed channel ids (empty = all audible)
         self.kit_raw = {}                # unprocessed base buffers {cid: (n,2)}
+        self.loop_bpm = {}                # {channel_id: source BPM of its loop sample}
         self._sc_src = None              # kick channel id (duck source)
         self._sc_set = {}                # {cid: depth} sidechained channels
         self._sc_hit = -1e9              # clock position (samples) of last kick hit
@@ -58,6 +60,10 @@ class Engine:
         self.ui_section = 0
         self.active = {}                # {channel_id: Loop} refreshed at bar lines
         self.rec_on = False
+        self.pad_mute_mode = False      # pads toggle track on/off instead of one-shots
+        self.live_rec = False           # arrangement capture: mutes write sections
+        self._live_shadow = {}          # (section_id, cid) -> loop id cleared by live mute
+        self._last_pick = {}            # cid -> most recently used loop id
         self._rec_open = {}
         self.learn = None               # None | "pads" | "padsB" | "knobs"
         self.learn_notes = []
@@ -207,7 +213,8 @@ class Engine:
                 buf = fxmod.reverb(buf, SR, r.get("size", 1.5), r.get("mix", 0.25))
         except ImportError:
             pass  # fx module not present yet: play raw
-        self.kit[cid] = buf
+        with self.lock:  # atomic swap: live voices keep the old buffer
+            self.kit[cid] = buf
 
     # ---- triggering ------------------------------------------------------
     def _audible(self, cid):
@@ -221,9 +228,13 @@ class Engine:
         buf = self.kit.get(cid)
         if buf is None or len(self.voices) >= MAX_VOICES or not self._audible(cid):
             return
+        rate = 1.0
+        lb = self.loop_bpm.get(cid)
+        if lb and lb > 20:
+            rate = self.bpm / float(lb)
         self.voices.append(
             Voice(buf, min(1.0, float(vel)) * self.ch_gain.get(cid, 0.9), delay,
-                  cid=cid))
+                  cid=cid, rate=rate))
         if cid == self._sc_src:
             self._sc_hit = self.clock
 
@@ -349,16 +360,49 @@ class Engine:
         ev["d"] = max(1, min(span, 16))
         self.rev += 1
 
+    def toggle_mute(self, cid):
+        """Pad-style mute flip. In live_rec, writes into the playing section."""
+        if cid in self.muted:
+            self.muted.discard(cid)
+            if self.live_rec and self.track.ch(cid) is not None:
+                sec = self.track.sections[min(self.ui_section,
+                                              len(self.track.sections) - 1)]
+                lid = self._live_shadow.pop((sec.id, cid),
+                                            self._last_pick.get(cid))
+                sec.picks[cid] = lid
+        else:
+            self.muted.add(cid)
+            if self.live_rec and self.track.ch(cid) is not None:
+                sec = self.track.sections[min(self.ui_section,
+                                              len(self.track.sections) - 1)]
+                if sec.picks.get(cid) is not None:
+                    self._live_shadow[(sec.id, cid)] = sec.picks[cid]
+                sec.picks[cid] = None
+        self.flash_pad(cid)
+
     # ---- sequencer -------------------------------------------------------
     def _fire_step(self, g, offset):
         sis = g % STEPS
         if sis % 16 == 0:  # bar line: refresh picks (quantized swaps land here)
             secs = self.track.sections
             si = (g // STEPS) % len(secs)
+            if self.live_rec and g > 0 and si == 0:
+                # arrangement capture: past the end, grow instead of cycling,
+                # carrying the current mute state into the new section
+                sec = self.track.add_section()
+                for c in self.track.channels:
+                    if not self._audible(c.id):
+                        sec.picks[c.id] = None
+                secs = self.track.sections
+                si = len(secs) - 1
+            else:
+                sec = secs[si]
             self.ui_section = si
-            sec = secs[si]
             self.active = {c.id: self.track.loop(sec.picks.get(c.id))
                            for c in self.track.channels}
+            for cid, lid in sec.picks.items():
+                if lid is not None:
+                    self._last_pick[cid] = lid
         d = self.step_len()
         for ch in self.track.channels:
             lp = self.active.get(ch.id)
@@ -402,21 +446,44 @@ class Engine:
                     continue
                 start = v.delay
                 v.delay = 0
-                chunk = v.buf[v.pos:v.pos + (frames - start)]
+                n = frames - start
                 g = v.gain
                 if v.cid is not None and v.cid in self._sc_set:
                     t = (self.clock - self._sc_hit) / SR
                     if 0.0 <= t < 0.3:  # fast attack, ~90ms exponential release
                         env = min(t / 0.003, 1.0) * float(np.exp(-t / 0.09))
                         g *= 1.0 - self._sc_set[v.cid] * env
-                if len(chunk):
-                    if v.rel_from is not None:
-                        idx = np.arange(v.pos, v.pos + len(chunk))
-                        amp = np.clip((v.rel_from + FADE - idx) / FADE, 0.0, 1.0)
-                        out[start:start + len(chunk)] += chunk * (g * amp)[:, None]
-                    else:
-                        out[start:start + len(chunk)] += chunk * g
-                    v.pos += len(chunk)
+                if v.rate == 1.0:
+                    chunk = v.buf[int(v.pos):int(v.pos) + n]
+                    if len(chunk):
+                        if v.rel_from is not None:
+                            idx = np.arange(int(v.pos), int(v.pos) + len(chunk))
+                            amp = np.clip((v.rel_from + FADE - idx) / FADE,
+                                          0.0, 1.0)
+                            out[start:start + len(chunk)] += chunk * (g * amp)[:, None]
+                        else:
+                            out[start:start + len(chunk)] += chunk * g
+                        v.pos += len(chunk)
+                else:
+                    # tempo-matched loop playback: linear-interpolated resample
+                    idx = v.pos + v.rate * np.arange(n, dtype=np.float64)
+                    i0 = idx.astype(np.int64)
+                    live = i0 < (len(v.buf) - 1)
+                    if live.any():
+                        i0l = i0[live]
+                        frac = (idx[live] - i0l)[:, None]
+                        seg = (v.buf[i0l] * (1.0 - frac)
+                               + v.buf[i0l + 1] * frac).astype(np.float32)
+                        if v.rel_from is not None:
+                            amp = np.clip((v.rel_from + FADE - i0l) / FADE,
+                                          0.0, 1.0)
+                            out[start:start + n][live] = (
+                                out[start:start + n][live]
+                                + seg * (g * amp)[:, None])
+                        else:
+                            out[start:start + n][live] = (
+                                out[start:start + n][live] + seg * g)
+                    v.pos = float(idx[-1]) + v.rate
                 if v.pos < len(v.buf):
                     keep.append(v)
             self.voices = keep

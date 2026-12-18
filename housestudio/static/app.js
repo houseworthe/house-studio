@@ -46,6 +46,11 @@ function connect() {
     } else if (m.type === "spec") {
       EqView.spec[m.ch] = m.bins;
       if (m.ch === sel.ch) EqView.redraw();
+    } else if (m.type === "exported") {
+      const b = $("banner");
+      b.hidden = false;
+      b.textContent = m.error ? `export failed: ${m.error}` : `\u2913 exported ${m.dur}s \u2192 ${m.path}`;
+      setTimeout(() => { if (!S?.engine?.learn) b.hidden = true; }, 6000);
     } else if (m.type === "wave") {
       FxWave.set(m.ch, m.peaks, m.dur);
       if (m.ch === sel.ch) {
@@ -56,7 +61,9 @@ function connect() {
     } else if (m.type === "samples") {
       SAMPLES = m.items;
       samplesLoaded = true;
-      renderSamples();
+      if (samplesLoaded) renderSampleBrowser();
+  if (samplesLoaded) renderSampleBrowser();
+      renderSampleBrowser();
     } else if (m.type === "playhead") {
       updatePlayhead(m);
     }
@@ -90,63 +97,16 @@ function render() {
   if (sel.ch != null && ws && ws.readyState === 1) {
     send({ cmd: "select", ch: sel.ch });
   }
-  renderTabs();
   renderPads();
   renderKnobs();
   renderArrangement();
   renderEditor();
-  renderSamples();
+  if (samplesLoaded) renderSampleBrowser();
   renderFx();
   renderTransport();
   if (!samplesLoaded) send({ cmd: "get_samples", ch: sel.ch });
 }
 
-function renderTabs() {
-  const el = $("chtabs");
-  el.replaceChildren();
-  for (const c of S.track.channels) {
-    const b = document.createElement("button");
-    b.className = "tab" + (c.id === sel.ch ? " active" : "");
-    b.textContent = c.name;
-    if (c.id === sel.ch) {
-      b.style.background = col(c);
-      b.style.borderColor = col(c);
-    }
-    b.title = "click = select · double-click = rename · right-click = delete";
-    b.onclick = () => {
-      if (c.id === sel.ch) return;  // don't re-render: keeps dblclick alive
-      sel.ch = c.id;
-      const sec = S.track.sections[ph.section] || S.track.sections[0];
-      const pick = sec && sec.picks[String(c.id)] != null ? sec.picks[String(c.id)] : null;
-      const bank = S.track.banks[String(c.id)] || [];
-      sel.loop = pick != null ? pick : (bank[0] || {}).id ?? null;
-      render();
-    };
-    b.ondblclick = () => editTabName(b, c);
-    b.oncontextmenu = (e) => {
-      e.preventDefault();
-      send({ cmd: "del_channel", ch: c.id });
-    };
-    el.append(b);
-  }
-}
-
-function editTabName(b, c) {
-  const input = document.createElement("input");
-  input.className = "tabedit";
-  input.value = c.name;
-  input.maxLength = 12;
-  b.replaceWith(input);
-  input.focus();
-  input.select();
-  const commit = () => send({ cmd: "rename_channel", ch: c.id, name: input.value });
-  input.onblur = commit;
-  input.onkeydown = (e) => {
-    if (e.key === "Enter") input.blur();
-    if (e.key === "Escape") { input.onblur = null; render(); }
-    e.stopPropagation();
-  };
-}
 
 // ---- pads panel ------------------------------------------------------------
 function renderPads() {
@@ -164,8 +124,14 @@ function renderPads() {
       t.style.background = col(c);
       t.textContent = c.name;
       t.dataset.cid = c.id;
-      t.title = `${c.name} — click to audition · drag a track here to swap`;
-      t.onclick = () => send({ cmd: "audition", ch: c.id });
+      if (S.engine.pad_mute_mode) {
+        t.classList.toggle("off", (S.engine.muted || []).includes(c.id));
+        t.title = `${c.name} — press to toggle on/off · knob ${i + 1} rides volume`;
+        t.onclick = () => send({ cmd: "toggle_mute", ch: c.id });
+      } else {
+        t.title = `${c.name} — click to audition · drag a track here to swap`;
+        t.onclick = () => send({ cmd: "audition", ch: c.id });
+      }
     } else {
       t.classList.add("dim");
       t.textContent = "\u2014";
@@ -228,7 +194,12 @@ function renderPads() {
   b2.textContent = "knobs";
   b2.title = "re-map knobs: turn K1\u2192K8 left to right";
   b2.onclick = () => send({ cmd: "learn_knobs" });
-  lr.append(b1, b2);
+  const b3 = document.createElement("button");
+  b3.className = "tbtn" + (S.engine.pad_mute_mode ? " on" : "");
+  b3.textContent = "mutes";
+  b3.title = "pads toggle tracks on/off (knobs keep riding volumes)";
+  b3.onclick = () => send({ cmd: "pad_mode", v: !S.engine.pad_mute_mode });
+  lr.append(b1, b2, b3);
   wrap.append(lr);
 }
 
@@ -316,52 +287,189 @@ function updateKnobBars() {
   });
 }
 
-function renderSamples() {
-  const ul = $("samplelist");
-  if (!ul || !S) return;
-  ul.replaceChildren();
-  const c = chan(sel.ch);
-  if (!c) return;
+let sampleView = "folders";   // folders | all | fav
+let sampleSearch = "";
+const openFolders = new Set();
 
-  if (c.kind === "midi") {
-    const sb = document.createElement("li");
-    sb.className = "sitem";
-    sb.textContent = "➡ synth bass";
-    sb.title = "play the synthesized bass on the keys again";
-    sb.onclick = () => send({ cmd: "clear_instr", ch: sel.ch });
-    ul.append(sb);
-  } else {
-    const syn = document.createElement("li");
-    syn.className = "sitem";
-    syn.textContent = "➡ synth one-shot";
-    syn.title = "use a synthesized drum sound on this channel";
-    syn.onclick = () => send({ cmd: "set_synth", ch: sel.ch, sound: "perc" });
-    ul.append(syn);
-    const keys = document.createElement("li");
-    keys.className = "sitem";
-    keys.textContent = "♪ keys / piano roll";
-    keys.title = "make this a MIDI channel: play it with the keys, edit on the roll";
-    keys.onclick = () => send({ cmd: "set_kind", ch: sel.ch, kind: "midi" });
-    ul.append(keys);
-  }
+const FOLDER_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+const HEART_ICON = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>';
 
-  const cur = (S.engine.sample_of || {})[String(sel.ch)];
-  if (!samplesLoaded) {
-    const li = document.createElement("li");
-    li.className = "sitem";
-    li.textContent = "…";
-    ul.append(li);
-    return;
-  }
-  for (const it of SAMPLES) {
-    const li = document.createElement("li");
-    li.className = "sitem" + (it.path === cur ? " cur" : "");
-    li.textContent = it.name;
-    li.title = `${it.path} · ${it.kb}KB — click to load into ${c.name}`;
-    li.onclick = () => send({ cmd: "set_sample", ch: sel.ch, path: it.path });
-    ul.append(li);
+function sampleRows(container, items) {
+  const cur = (S.engine.sample_of || {})[String(sel.ch)] || "";
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = "samrow";
+    const nm = document.createElement("span");
+    nm.className = "samname" + (it.path === cur ? " cur" : "");
+    nm.textContent = (it.loop ? "\u2913 " : "") + it.name;
+    row.title = it.loop
+      ? `${it.path} · loop${it.lbpm ? " @ " + it.lbpm + " BPM" : ""} — click to drop into the groove`
+      : `${it.path} · ${it.kb}KB — click to load · double-click to rename`;
+    row.onclick = () => send({ cmd: it.loop ? "set_loop" : "set_sample", ch: sel.ch, path: it.path });
+    row.ondblclick = (e) => {
+      if (e.target.closest(".heart")) return;
+      const inp = document.createElement("input");
+      inp.className = "srename";
+      inp.value = it.name;
+      nm.replaceChildren(inp);
+      inp.focus();
+      inp.select();
+      const done = (commit) => {
+        if (commit && inp.value.trim() && inp.value.trim() !== it.name) {
+          send({ cmd: "sample_rename", path: it.path, name: inp.value.trim() });
+        }
+        refreshSamples();
+      };
+      inp.onblur = () => done(true);
+      inp.onkeydown = (ev) => {
+        if (ev.key === "Enter") done(true);
+        if (ev.key === "Escape") done(false);
+        ev.stopPropagation();
+      };
+    };
+    row.draggable = true;
+    row.ondragstart = (e) => {
+      e.dataTransfer.setData("text/plain", JSON.stringify({ sample: it.path }));
+      e.dataTransfer.effectAllowed = "move";
+    };
+    const heart = document.createElement("button");
+    heart.className = "heart" + (it.fav ? " on" : "");
+    heart.innerHTML = HEART_ICON;
+    heart.title = it.fav ? "unfavorite" : "favorite";
+    heart.onclick = (e) => {
+      e.stopPropagation();
+      send({ cmd: "sample_fav", path: it.path, v: !it.fav });
+    };
+    row.append(nm, heart);
+    container.append(row);
   }
 }
+
+function refreshSamples() {
+  send({ cmd: "get_samples", ch: sel.ch });
+}
+
+function renderSampleBrowser() {
+  const panel = $("samplebrowser");
+  if (!panel || !S) return;
+  panel.replaceChildren();
+  const c = chan(sel.ch);
+
+  const ctrl = document.createElement("div");
+  ctrl.className = "samctrl";
+  const mk = (label, view, title) => {
+    const b = document.createElement("button");
+    b.className = "sambtn" + (sampleView === view ? " on" : "");
+    b.textContent = label;
+    b.title = title;
+    b.onclick = () => { sampleView = view; renderSampleBrowser(); };
+    return b;
+  };
+  ctrl.append(mk("All", "all", "every sample, flat"),
+              mk("\u2665", "fav", "your favorites"));
+  const search = document.createElement("input");
+  search.className = "samsearch";
+  search.type = "search";
+  search.placeholder = "search";
+  search.value = sampleSearch;
+  search.oninput = () => {
+    sampleSearch = search.value.toLowerCase();
+    if (sampleSearch) sampleView = "all";
+    renderSampleBrowser();
+  };
+  ctrl.append(search);
+  panel.append(ctrl);
+
+  const list = document.createElement("div");
+  list.className = "samlist";
+  const q = sampleSearch.trim();
+  const match = (it) => !q || it.path.toLowerCase().includes(q);
+
+  if (sampleView === "all" || sampleView === "fav" || q) {
+    let items = SAMPLES.filter(match);
+    if (sampleView === "fav" && !q) items = items.filter((i) => i.fav);
+    if (c && c.kind === "midi") {
+      const sb = document.createElement("div");
+      sb.className = "samrow special";
+      sb.textContent = "\u21aa synth bass";
+      sb.title = "play the synthesized bass on the keys";
+      sb.onclick = () => send({ cmd: "clear_instr", ch: sel.ch });
+      list.append(sb);
+    } else if (c) {
+      const syn = document.createElement("div");
+      syn.className = "samrow special";
+      syn.textContent = "\u21aa synth one-shot";
+      syn.title = "use a synthesized drum sound on this channel";
+      syn.onclick = () => send({ cmd: "set_synth", ch: sel.ch, sound: "perc" });
+      const keys = document.createElement("div");
+      keys.className = "samrow special";
+      keys.textContent = "\u266a keys / piano roll";
+      keys.title = "make this a MIDI channel: play it with the keys";
+      keys.onclick = () => send({ cmd: "set_kind", ch: sel.ch, kind: "midi" });
+      list.append(syn, keys);
+    }
+    sampleRows(list, items);
+  } else {
+    const folders = new Map();
+    for (const it of SAMPLES) {
+      const f = it.path.includes("/") ? it.path.split("/")[0] : "(loose)";
+      if (!folders.has(f)) folders.set(f, []);
+      folders.get(f).push(it);
+    }
+    const entries = [...folders.entries()]
+      .sort((a, b) => (a[0] === "(loose)") - (b[0] === "(loose)") || a[0].localeCompare(b[0]));
+    for (const [f, items] of entries) {
+      const fol = document.createElement("div");
+      fol.className = "sfolder";
+      const head = document.createElement("div");
+      head.className = "sfhead";
+      head.innerHTML = `${FOLDER_ICON}<span class="sfname">${f}</span><span class="sfcount">${items.length}</span>`;
+      head.title = `${f} — ${items.length} samples · click to open/close · double-click to rename · drop samples here`;
+      head.onclick = () => { openFolders.has(f) ? openFolders.delete(f) : openFolders.add(f); renderSampleBrowser(); };
+      head.ondblclick = (e) => {
+        if (e.target.tagName === "INPUT") return;
+        const inp = document.createElement("input");
+        inp.className = "srename";
+        inp.value = f;
+        head.replaceChildren(inp);
+        inp.focus();
+        inp.select();
+        const done = (commit) => {
+          if (commit && inp.value.trim() && inp.value.trim() !== f) {
+            send({ cmd: "folder_rename", folder: f, name: inp.value.trim() });
+            setTimeout(refreshSamples, 300);
+          } else {
+            renderSampleBrowser();
+          }
+        };
+        inp.onblur = () => done(true);
+        inp.onkeydown = (ev) => {
+          if (ev.key === "Enter") done(true);
+          if (ev.key === "Escape") done(false);
+          ev.stopPropagation();
+        };
+      };
+      head.ondragover = (e) => { e.preventDefault(); head.classList.add("dragover"); };
+      head.ondragleave = () => head.classList.remove("dragover");
+      head.ondrop = (e) => {
+        e.preventDefault();
+        head.classList.remove("dragover");
+        try {
+          const d = JSON.parse(e.dataTransfer.getData("text/plain"));
+          if (d.sample && d.sample.split("/")[0] !== f) {
+            send({ cmd: "sample_move", path: d.sample, folder: f });
+            setTimeout(refreshSamples, 300);
+          }
+        } catch { /* bad payload */ }
+      };
+      fol.append(head);
+      if (openFolders.has(f)) sampleRows(fol, items);
+      list.append(fol);
+    }
+  }
+  panel.append(list);
+}
+
 
 function renderArrangement() {
   const tools = $("arrtools");
@@ -1245,7 +1353,7 @@ function updatePlayhead(d) {
   $("meter").firstElementChild.style.inlineSize =
     Math.min(100, Math.round(d.peak * 100)) + "%";
   $("play").textContent = d.playing ? "\u25a0" : "\u25b6";
-  $("rec").classList.toggle("armed", !!d.rec);
+  $("rec").classList.toggle("armed", !!d.rec || !!d.live_rec);
   updateKnobBars();
   if (lastRev === null) lastRev = d.rev;
   else if (d.rev !== lastRev) { lastRev = d.rev; send({ cmd: "refresh" }); }
@@ -1445,7 +1553,10 @@ function initRollDrawing() {
 // ---- transport wiring -------------------------------------------------------
 function initTransport() {
   $("play").onclick = () => send({ cmd: ph.playing ? "stop" : "play" });
-  $("rec").onclick = () => send({ cmd: "rec", v: !S.engine.rec });
+  $("rec").onclick = () => {
+    if (S.engine.pad_mute_mode) send({ cmd: "live_rec", v: !S.engine.live_rec });
+    else send({ cmd: "rec", v: !S.engine.rec });
+  };
   const flash = (btn, mark) => {
     const old = btn.textContent;
     btn.textContent = mark;
@@ -1454,6 +1565,7 @@ function initTransport() {
   };
   $("save").onclick = () => { send({ cmd: "save" }); flash($("save"), "\u2713"); };
   $("loadbtn").onclick = () => { send({ cmd: "load" }); flash($("loadbtn"), "\u21bb"); };
+  $("export").onclick = () => { send({ cmd: "export" }); flash($("export"), "\u23f3"); };
   $("bpm").onchange = (e) => send({ cmd: "bpm", v: +e.target.value });
   window.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
